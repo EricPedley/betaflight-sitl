@@ -63,6 +63,12 @@ class L2F(Simulator):
             self.joystick_values[4] = 2000
             self.joystick_values[5] = 2000
 
+        # Velocity estimation via EMA-filtered finite differences (matches real_deployment)
+        self.velocity_filter_alpha = 0.3
+        self._prev_position = None
+        self._prev_time = None
+        self._filtered_velocity = np.zeros(3)
+
     def set_joystick_channels(self, joystick_values):
         self.joystick_values = joystick_values
 
@@ -100,9 +106,26 @@ class L2F(Simulator):
         # Extract state
         position = self.env._position[0].cpu().numpy()
         quaternion = self.env._quaternion[0].cpu().numpy()  # (w, x, y, z)
-        linear_velocity = self.env._velocity[0].cpu().numpy()
         angular_velocity = self.env._angular_velocity[0].cpu().numpy()
         rotor_speeds = self.env._rotor_speeds[0].cpu().numpy()
+
+        # Estimate velocity via EMA-filtered finite differences (matches real_deployment)
+        current_time = time.time()
+        if self._prev_position is None or self._prev_time is None:
+            self._prev_position = position.copy()
+            self._prev_time = current_time
+            linear_velocity = np.zeros(3)
+        else:
+            dt = current_time - self._prev_time
+            if dt < 0.001:
+                linear_velocity = self._filtered_velocity
+            else:
+                raw_velocity = (position - self._prev_position) / dt
+                alpha = self.velocity_filter_alpha
+                self._filtered_velocity = alpha * raw_velocity + (1 - alpha) * self._filtered_velocity
+                linear_velocity = self._filtered_velocity
+            self._prev_position = position.copy()
+            self._prev_time = current_time
 
         # Ground collision handling
         if position[2] <= 0.0:
@@ -112,6 +135,7 @@ class L2F(Simulator):
             self.env._quaternion[0] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.env.device)
             self.env._angular_velocity[0] = 0.0
             linear_velocity = np.zeros(3)
+            self._filtered_velocity = np.zeros(3)
             angular_velocity = np.zeros(3)
             quaternion = np.array([1.0, 0.0, 0.0, 0.0])
 
