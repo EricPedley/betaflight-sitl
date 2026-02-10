@@ -142,7 +142,6 @@ class L2F(Simulator):
         # Build RC channels to send to Betaflight
         # Channels 0-6: joystick input
         # Channels 7-15: state feedback for NN policy
-        vx, vy, vz = linear_velocity
         quat_xyzw = np.array([quaternion[1], quaternion[2], quaternion[3], quaternion[0]])
         orientation_rot = R.from_quat(quat_xyzw, scalar_first=False)
 
@@ -156,6 +155,8 @@ class L2F(Simulator):
         # Compute body frame setpoint error: R^T * (target - position)
         # Target is [0, 0, 1] (hover at 1m height)
         target_position = np.array([0.0, 0.0, 1.0])
+        self.env._desired_pos_w = torch.tensor(target_position, dtype=torch.float32).unsqueeze(0)
+        self.env._desired_quat_w = torch.tensor([1,0,0,0],dtype=torch.float32).unsqueeze(0)
         position_error_world = target_position - position
         # Rotate to body frame using R^T (inverse rotation)
         body_setpoint_error = orientation_rot.inv().apply(position_error_world)
