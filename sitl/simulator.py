@@ -3,11 +3,15 @@ from .sim_base import Simulator
 import numpy as np
 import time
 from scipy.spatial.transform import Rotation as R
-import rerun as rr
+try:
+    import rerun as rr
+except ImportError:  # rerun is optional for headless experiment mode
+    rr = None
 import torch
 
 from .drone_env import QuadcopterEnv
 from .quaternion_utils import rotate_vector_by_quaternion_conj
+from .experiment import ExperimentRecorder, RcCallable
 
 motor_action_remapping = [3,0,1,2] # this is necessary because in betaflight's sitl.c the motor commands are reordered before being sent out
 
@@ -20,7 +24,11 @@ class L2F(Simulator):
             UDP_IP = "127.0.0.1",
             SIMULATOR_MAX_RC_CHANNELS=16, # https://github.com/betaflight/betaflight/blob/a94083e77d6258bbf9b8b5388a82af9498c923e9/src/platform/SIMULATOR/target/SITL/target.h#L238
             AUTO_ARM=False,
-            parameters_file=None
+            parameters_file=None,
+            experiment_mode: bool = False,
+            pin_mode: str = "off",          # "off" | "kinematics" | "full"
+            rc_source: RcCallable | None = None,
+            recorder: ExperimentRecorder | None = None,
         ):
         super().__init__(PORT_PWM, PORT_STATE, PORT_RC, UDP_IP, SIMULATOR_MAX_RC_CHANNELS)
 
@@ -50,6 +58,13 @@ class L2F(Simulator):
         self.max_rpm = self.env._max_rpm
 
         self.previous_time = None
+
+        self.experiment_mode = experiment_mode
+        self.pin_mode = pin_mode
+        self.rc_source = rc_source
+        self.recorder = recorder
+        self._sim_t0 = None
+        self._step_count = 0
 
         # Initialize rerun with web viewer
         # rr.init("Quadcopter_Simulator", spawn=False)
@@ -128,8 +143,21 @@ class L2F(Simulator):
 
         linear_velocity_obs = self.env._velocity[0].cpu().numpy()
 
-        # Ground collision handling
-        if position[2] <= 0.0:
+        # State pinning (overrides physics integration; rotor speeds untouched)
+        if self.pin_mode in ("kinematics", "full"):
+            self.env._position[0] = torch.tensor([0.0, 0.0, 1.0], device=self.env.device)
+            self.env._velocity[0] = 0.0
+            position = self.env._position[0].cpu().numpy()
+            linear_velocity_obs = np.zeros(3)
+            self._filtered_velocity = np.zeros(3)
+        if self.pin_mode == "full":
+            self.env._quaternion[0] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.env.device)
+            self.env._angular_velocity[0] = 0.0
+            quaternion = np.array([1.0, 0.0, 0.0, 0.0])
+            angular_velocity = np.zeros(3)
+
+        # Ground collision handling (only when not pinning)
+        if self.pin_mode == "off" and position[2] <= 0.0:
             position[2] = 0.0
             self.env._position[0, 2] = 0.0
             self.env._velocity[0] = 0.0
@@ -140,9 +168,32 @@ class L2F(Simulator):
             angular_velocity = np.zeros(3)
             quaternion = np.array([1.0, 0.0, 0.0, 0.0])
 
-        # Build RC channels to send to Betaflight
-        # Channels 0-6: joystick input
-        # Channels 7-15: state feedback for NN policy
+        # Build RC channels to send to Betaflight.
+        # Experiment mode: take 16 channels straight from rc_source(t); skip state encoding.
+        # Normal mode: joystick on 0-7, state-feedback for NN policy on 7-15.
+        if self.experiment_mode:
+            sim_t = self._step_count * self.env.dt
+            self._step_count += 1
+            if self.rc_source is not None:
+                rc_vals = list(self.rc_source(sim_t))
+                if len(rc_vals) < self.SIMULATOR_MAX_RC_CHANNELS:
+                    rc_vals += [1500] * (self.SIMULATOR_MAX_RC_CHANNELS - len(rc_vals))
+                channels = rc_vals[: self.SIMULATOR_MAX_RC_CHANNELS]
+            else:
+                channels = [1500] * self.SIMULATOR_MAX_RC_CHANNELS
+            self.set_rc_channels(channels)
+            if self.recorder is not None:
+                self.recorder.record(
+                    t=sim_t,
+                    motor_cmd=motor_input,
+                    rotor_rpm=rotor_speeds,
+                    ang_vel=angular_velocity,
+                    quat=quaternion,
+                    position=position,
+                    rc=channels,
+                )
+            return position, quaternion, linear_velocity_obs, angular_velocity, accelerometer, 101325, rotor_speeds
+
         quat_xyzw = np.array([quaternion[1], quaternion[2], quaternion[3], quaternion[0]])
         orientation_rot = R.from_quat(quat_xyzw, scalar_first=False)
 
@@ -181,29 +232,37 @@ class L2F(Simulator):
         channels[14] = rescale(quat_xyz[1])
         channels[15] = rescale(quat_xyz[2])
 
-        # Log RC channels with semantic names
-        rr.log("rc/joystick/roll", rr.Scalars(float(self.joystick_values[0])))
-        rr.log("rc/joystick/pitch", rr.Scalars(float(self.joystick_values[1])))
-        rr.log("rc/joystick/throttle", rr.Scalars(float(self.joystick_values[2])))
-        rr.log("rc/joystick/yaw", rr.Scalars(float(self.joystick_values[3])))
-        rr.log("rc/joystick/arm", rr.Scalars(float(self.joystick_values[4])))
-        rr.log("rc/joystick/mode", rr.Scalars(float(self.joystick_values[5])))
-        rr.log("rc/joystick/aux3", rr.Scalars(float(self.joystick_values[6])))
-        rr.log("rc/joystick/aux4", rr.Scalars(float(self.joystick_values[7])))
-
-        rr.log("rc/state/body_setpoint_error_x", rr.Scalars(float(body_setpoint_error[0])))
-        rr.log("rc/state/body_setpoint_error_y", rr.Scalars(float(body_setpoint_error[1])))
-        rr.log("rc/state/body_setpoint_error_z", rr.Scalars(float(body_setpoint_error[2])))
-        rr.log("rc/state/body_velocity_x", rr.Scalars(float(body_velocity[0])))
-        rr.log("rc/state/body_velocity_y", rr.Scalars(float(body_velocity[1])))
-        rr.log("rc/state/body_velocity_z", rr.Scalars(float(body_velocity[2])))
-        rr.log("rc/state/quat_x", rr.Scalars(float(quat_xyz[0])))
-        rr.log("rc/state/quat_y", rr.Scalars(float(quat_xyz[1])))
-        rr.log("rc/state/quat_z", rr.Scalars(float(quat_xyz[2])))
+        if rr is not None:
+            rr.log("rc/joystick/roll", rr.Scalars(float(self.joystick_values[0])))
+            rr.log("rc/joystick/pitch", rr.Scalars(float(self.joystick_values[1])))
+            rr.log("rc/joystick/throttle", rr.Scalars(float(self.joystick_values[2])))
+            rr.log("rc/joystick/yaw", rr.Scalars(float(self.joystick_values[3])))
+            rr.log("rc/joystick/arm", rr.Scalars(float(self.joystick_values[4])))
+            rr.log("rc/joystick/mode", rr.Scalars(float(self.joystick_values[5])))
+            rr.log("rc/joystick/aux3", rr.Scalars(float(self.joystick_values[6])))
+            rr.log("rc/joystick/aux4", rr.Scalars(float(self.joystick_values[7])))
+            rr.log("rc/state/body_setpoint_error_x", rr.Scalars(float(body_setpoint_error[0])))
+            rr.log("rc/state/body_setpoint_error_y", rr.Scalars(float(body_setpoint_error[1])))
+            rr.log("rc/state/body_setpoint_error_z", rr.Scalars(float(body_setpoint_error[2])))
+            rr.log("rc/state/body_velocity_x", rr.Scalars(float(body_velocity[0])))
+            rr.log("rc/state/body_velocity_y", rr.Scalars(float(body_velocity[1])))
+            rr.log("rc/state/body_velocity_z", rr.Scalars(float(body_velocity[2])))
+            rr.log("rc/state/quat_x", rr.Scalars(float(quat_xyz[0])))
+            rr.log("rc/state/quat_y", rr.Scalars(float(quat_xyz[1])))
+            rr.log("rc/state/quat_z", rr.Scalars(float(quat_xyz[2])))
 
         self.set_rc_channels(channels)
 
         return position, quaternion, linear_velocity_obs, angular_velocity, accelerometer, 101325, rotor_speeds
+
+    def reset(self):
+        """Reset env state and step counters; rotor speeds clear too."""
+        self.env.reset()
+        self._step_count = 0
+        self._sim_t0 = None
+        self._prev_position = None
+        self._prev_time = None
+        self._filtered_velocity = np.zeros(3)
 
     async def run(self):
         self.previous_time = time.time()
