@@ -168,10 +168,9 @@ class L2F(Simulator):
         rescale = lambda v: max(988, min(2012, int((v + 1) * 512 + 988)))  # PWM: [-1, 1] -> [988, 2012], matches real hardware
         channels = [*self.joystick_values, *([0]*8)]
         # Channels 7-9: body frame setpoint error (direct NN input)
-        # Apply tanh(2x) nonlinearity before rescale for higher precision at low magnitudes
-        channels[7] = rescale(np.tanh(2 * body_setpoint_error[0]))
-        channels[8] = rescale(np.tanh(2 * body_setpoint_error[1]))
-        channels[9] = rescale(np.tanh(2 * body_setpoint_error[2]))
+        channels[7] = rescale(body_setpoint_error[0])
+        channels[8] = rescale(body_setpoint_error[1])
+        channels[9] = rescale(body_setpoint_error[2])
         # Channels 10-12: body frame velocity (direct NN input)
         channels[10] = rescale(body_velocity[0])
         channels[11] = rescale(body_velocity[1])
