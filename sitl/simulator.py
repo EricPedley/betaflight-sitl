@@ -6,7 +6,8 @@ from scipy.spatial.transform import Rotation as R
 import rerun as rr
 import torch
 
-from .drone_env import QuadcopterEnv, rotate_vector_by_quaternion_conj
+from .drone_env import QuadcopterEnv
+from .quaternion_utils import rotate_vector_by_quaternion_conj
 
 motor_action_remapping = [3,0,1,2] # this is necessary because in betaflight's sitl.c the motor commands are reordered before being sent out
 
@@ -36,12 +37,12 @@ class L2F(Simulator):
         self.env = QuadcopterEnv(
             num_envs=1,
             config_path=config_path,
-            dt=0.001,  # Will be updated dynamically
+            dt=1/500,
             render_mode="human",  # drone_env handles rendering
             device="cpu",
             dynamics_randomization_delta=0.0,
-            observation_delay_steps=1,
-            auto_reset=False  # Simulator handles its own reset logic
+            observation_delay_steps=0,
+            autoreset=False  # Simulator handles its own reset logic
         )
         self.env.reset()
 
@@ -64,7 +65,7 @@ class L2F(Simulator):
             self.joystick_values[5] = 2000
 
         # Velocity estimation via EMA-filtered finite differences (matches real_deployment)
-        self.velocity_filter_alpha = 0.3
+        self.velocity_filter_alpha = 1.0#0.3
         self._prev_position = None
         self._prev_time = None
         self._filtered_velocity = np.zeros(3)
@@ -73,11 +74,12 @@ class L2F(Simulator):
         self.joystick_values = joystick_values
 
     async def step(self, motor_input):
-        simulation_dt = time.time() - self.previous_time
-        self.previous_time = time.time()
+        # simulation_dt = time.time() - self.previous_time
+        # self.previous_time = time.time()
 
-        # Update env dt
-        self.env.dt = simulation_dt
+        # # Update env dt
+        # self.env.dt = simulation_dt
+        simulation_dt = self.env.dt
 
         # Store previous velocity for accelerometer calculation
         prev_velocity = self.env._velocity[0].clone()
@@ -93,7 +95,7 @@ class L2F(Simulator):
 
         # Compute accelerometer (specific force in body frame)
         velocity_change = self.env._velocity[0] - prev_velocity
-        acceleration_world = velocity_change / max(simulation_dt, 1e-6)
+        acceleration_world = velocity_change / simulation_dt
         gravity_world = torch.tensor([0.0, 0.0, -9.81], device=self.env.device)
         specific_force_world = acceleration_world - gravity_world
         # Transform to body frame
@@ -114,18 +116,17 @@ class L2F(Simulator):
         if self._prev_position is None or self._prev_time is None:
             self._prev_position = position.copy()
             self._prev_time = current_time
-            linear_velocity = np.zeros(3)
+            linear_velocity_obs = np.zeros(3)
         else:
-            dt = current_time - self._prev_time
-            if dt < 0.001:
-                linear_velocity = self._filtered_velocity
-            else:
-                raw_velocity = (position - self._prev_position) / dt
-                alpha = self.velocity_filter_alpha
-                self._filtered_velocity = alpha * raw_velocity + (1 - alpha) * self._filtered_velocity
-                linear_velocity = self._filtered_velocity
+            dt = self.env.dt#current_time - self._prev_time
+            raw_velocity = (position - self._prev_position) / dt
+            alpha = self.velocity_filter_alpha
+            self._filtered_velocity = alpha * raw_velocity + (1 - alpha) * self._filtered_velocity
+            linear_velocity_obs = self._filtered_velocity
             self._prev_position = position.copy()
             self._prev_time = current_time
+
+        linear_velocity_obs = self.env._velocity[0].cpu().numpy()
 
         # Ground collision handling
         if position[2] <= 0.0:
@@ -134,7 +135,7 @@ class L2F(Simulator):
             self.env._velocity[0] = 0.0
             self.env._quaternion[0] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.env.device)
             self.env._angular_velocity[0] = 0.0
-            linear_velocity = np.zeros(3)
+            linear_velocity_obs = np.zeros(3)
             self._filtered_velocity = np.zeros(3)
             angular_velocity = np.zeros(3)
             quaternion = np.array([1.0, 0.0, 0.0, 0.0])
@@ -162,14 +163,15 @@ class L2F(Simulator):
         body_setpoint_error = orientation_rot.inv().apply(position_error_world)
 
         # Compute body frame velocity: R^T * world_velocity
-        body_velocity = orientation_rot.inv().apply(linear_velocity)
+        body_velocity = orientation_rot.inv().apply(linear_velocity_obs)
 
         rescale = lambda v: max(988, min(2012, int((v + 1) * 512 + 988)))  # PWM: [-1, 1] -> [988, 2012], matches real hardware
         channels = [*self.joystick_values, *([0]*8)]
         # Channels 7-9: body frame setpoint error (direct NN input)
-        channels[7] = rescale(body_setpoint_error[0])
-        channels[8] = rescale(body_setpoint_error[1])
-        channels[9] = rescale(body_setpoint_error[2])
+        # Apply tanh(2x) nonlinearity before rescale for higher precision at low magnitudes
+        channels[7] = rescale(np.tanh(2 * body_setpoint_error[0]))
+        channels[8] = rescale(np.tanh(2 * body_setpoint_error[1]))
+        channels[9] = rescale(np.tanh(2 * body_setpoint_error[2]))
         # Channels 10-12: body frame velocity (direct NN input)
         channels[10] = rescale(body_velocity[0])
         channels[11] = rescale(body_velocity[1])
@@ -202,7 +204,7 @@ class L2F(Simulator):
 
         self.set_rc_channels(channels)
 
-        return position, quaternion, linear_velocity, angular_velocity, accelerometer, 101325, rotor_speeds
+        return position, quaternion, linear_velocity_obs, angular_velocity, accelerometer, 101325, rotor_speeds
 
     async def run(self):
         self.previous_time = time.time()
